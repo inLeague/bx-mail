@@ -17,6 +17,9 @@
  */
 package ortus.boxlang.modules.mail.schedulers;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -28,6 +31,8 @@ import ortus.boxlang.runtime.BoxRuntime;
 import ortus.boxlang.runtime.async.tasks.BaseScheduler;
 import ortus.boxlang.runtime.async.tasks.ScheduledTask;
 import ortus.boxlang.runtime.cache.providers.ICacheProvider;
+import ortus.boxlang.runtime.cache.store.FileSystemStore;
+import ortus.boxlang.runtime.cache.store.IObjectStore;
 import ortus.boxlang.runtime.dynamic.casters.BooleanCaster;
 import ortus.boxlang.runtime.dynamic.casters.DoubleCaster;
 import ortus.boxlang.runtime.dynamic.casters.IntegerCaster;
@@ -35,6 +40,7 @@ import ortus.boxlang.runtime.dynamic.casters.LongCaster;
 import ortus.boxlang.runtime.dynamic.casters.StructCaster;
 import ortus.boxlang.runtime.logging.BoxLangLogger;
 import ortus.boxlang.runtime.scopes.Key;
+import ortus.boxlang.runtime.services.CacheService;
 import ortus.boxlang.runtime.types.Array;
 import ortus.boxlang.runtime.types.IStruct;
 import ortus.boxlang.runtime.types.Struct;
@@ -54,6 +60,16 @@ public class SpoolScheduler extends BaseScheduler {
 	private static final BoxLangLogger	logger					= runtime.getLoggingService().getLogger( "MailSpool" );
 
 	/**
+	 * Minimum time between spool-cache rebuilds triggered by reconciliation.
+	 */
+	private static final long			RECONCILE_MIN_INTERVAL_MS	= 120_000L;
+
+	/**
+	 * Timestamp (ms epoch) of the last spool-cache rebuild.
+	 */
+	private static volatile long		lastRebuildTimestamp		= 0L;
+
+	/**
 	 * Default constructor
 	 */
 	public SpoolScheduler() {
@@ -65,33 +81,7 @@ public class SpoolScheduler extends BaseScheduler {
 	 */
 	@Override
 	public void configure() {
-		if ( !runtime.getCacheService().hasCache( spoolCache ) ) {
-			runtime.getCacheService().createCache(
-			    spoolCache,
-			    Key.boxCacheProvider,
-			    Struct.of(
-			        Key.objectStore, MailKeys.fileSystemStore.getName(),
-			        Key.directory, moduleSettings.getAsString( MailKeys.spoolDirectory ),
-			        Key.defaultTimeout, IntegerCaster.cast( moduleSettings.get( MailKeys.spoolTimeout ) ),
-			        Key.useLastAccessTimeouts, false,
-			        Key.evictCount, 0
-			    )
-			);
-		}
-
-		if ( !runtime.getCacheService().hasCache( bounceCache ) ) {
-			runtime.getCacheService().createCache(
-			    bounceCache,
-			    Key.boxCacheProvider,
-			    Struct.of(
-			        Key.objectStore, MailKeys.fileSystemStore.getName(),
-			        Key.directory, moduleSettings.getAsString( MailKeys.bounceDirectory ),
-			        Key.defaultTimeout, IntegerCaster.cast( moduleSettings.get( MailKeys.bounceTimeout ) ),
-			        Key.useLastAccessTimeouts, false,
-			        Key.evictCount, 0
-			    )
-			);
-		}
+		ensureSpoolCaches( runtime.getCacheService() );
 
 		long spoolIntervalMillis = LongCaster.cast( DoubleCaster.cast( moduleSettings.get( MailKeys.spoolInterval ) ) * minuteToMilisMulitplier );
 
@@ -102,6 +92,46 @@ public class SpoolScheduler extends BaseScheduler {
 		    .onFailure( SpoolScheduler::onSpoolFailure )
 		    .onSuccess( SpoolScheduler::onSpoolProcessed );
 
+	}
+
+	/**
+	 * Creates the spool and bounce caches if they are not already registered.
+	 *
+	 * @param cacheService the runtime cache service
+	 */
+	private static void ensureSpoolCaches( CacheService cacheService ) {
+		if ( !cacheService.hasCache( spoolCache ) ) {
+			cacheService.createCache( spoolCache, Key.boxCacheProvider, spoolCacheConfig() );
+		}
+		if ( !cacheService.hasCache( bounceCache ) ) {
+			cacheService.createCache( bounceCache, Key.boxCacheProvider, bounceCacheConfig() );
+		}
+	}
+
+	/**
+	 * The object-store config for the spool cache.
+	 */
+	private static IStruct spoolCacheConfig() {
+		return Struct.of(
+		    Key.objectStore, MailKeys.fileSystemStore.getName(),
+		    Key.directory, moduleSettings.getAsString( MailKeys.spoolDirectory ),
+		    Key.defaultTimeout, IntegerCaster.cast( moduleSettings.get( MailKeys.spoolTimeout ) ),
+		    Key.useLastAccessTimeouts, false,
+		    Key.evictCount, 0
+		);
+	}
+
+	/**
+	 * The object-store config for the bounce cache.
+	 */
+	private static IStruct bounceCacheConfig() {
+		return Struct.of(
+		    Key.objectStore, MailKeys.fileSystemStore.getName(),
+		    Key.directory, moduleSettings.getAsString( MailKeys.bounceDirectory ),
+		    Key.defaultTimeout, IntegerCaster.cast( moduleSettings.get( MailKeys.bounceTimeout ) ),
+		    Key.useLastAccessTimeouts, false,
+		    Key.evictCount, 0
+		);
 	}
 
 	/**
@@ -121,8 +151,13 @@ public class SpoolScheduler extends BaseScheduler {
 
 		cache.getKeysStream()
 		    .forEach( key -> {
-			    var attempt = cache.get( key );
-			    if ( attempt.isPresent() ) {
+			    try {
+				    var attempt = cache.get( key );
+				    if ( !attempt.isPresent() ) {
+					    // The key is enumerated but can't be read back from the store.
+					    // Leave it on disk; reconcileSpoolDirectory() will reclaim or log it.
+					    return;
+				    }
 				    IStruct entryData = StructCaster.cast( attempt.get() );
 				    try {
 					    Email message;
@@ -168,11 +203,87 @@ public class SpoolScheduler extends BaseScheduler {
 				    } finally {
 					    cache.clear( key );
 				    }
+			    } catch ( Exception e ) {
+				    // Reading back / deserializing this spool entry failed unexpectedly.
+				    // Leave the file on disk and let reconciliation handle it, but never
+				    // allow one bad entry to abort the drain of the rest.
+				    String readFailure = String.format(
+				        "Failed to read spooled message [%s]: %s",
+				        key,
+				        e.getMessage()
+				    );
+				    result.getAsArray( MailKeys.messages ).push( readFailure );
+				    logger.atError().log( readFailure );
 			    }
 		    } );
 
+		reconcileSpoolDirectory();
+
 		return result;
 
+	}
+
+	/**
+	 * Cross-checks the raw spool directory against the cache's own view.
+	 *
+	 * <p>
+	 * In some cases a spooled entry is written to disk but the running
+	 * {@code fileSystemStore} provider loses track of it, so the drain loop skips it
+	 * every cycle. Rebuilding the spool cache (which mirrors a container restart)
+	 * recreates a store that re-reads the directory and reclaims such entries.
+	 * This rebuild is non-destructive: {@code CacheService#shutdownCache} and
+	 * {@code FileSystemStore#shutdown()} do not delete spool files, so pending mail
+	 * is never lost.
+	 * </p>
+	 */
+	private static void reconcileSpoolDirectory() {
+		try {
+			ICacheProvider cache = runtime.getCacheService().getCache( spoolCache );
+			IObjectStore store = cache.getObjectStore();
+			if ( !( store instanceof FileSystemStore fileSystemStore ) ) {
+				return;
+			}
+
+			Path directory = fileSystemStore.getDirectory();
+			if ( directory == null || !Files.isDirectory( directory ) ) {
+				return;
+			}
+
+			long		now		= System.currentTimeMillis();
+			long		minAgeMs	= 30_000L;	// only treat entries older than 30s as stranded
+			boolean		stranded	= false;
+
+			try ( var paths = Files.list( directory ) ) {
+				for ( Path entry : paths.filter( p -> p.getFileName().toString().endsWith( ".cache" ) ).toList() ) {
+					try {
+						if ( Files.getLastModifiedTime( entry ).toMillis() > now - minAgeMs ) {
+							continue;	// too fresh; likely still being written
+						}
+					} catch ( IOException e ) {
+						continue;
+					}
+					String name		= entry.getFileName().toString();
+					String derivedKey	= name.substring( 0, name.length() - ".cache".length() );
+					if ( !cache.get( derivedKey ).isPresent() ) {
+						stranded = true;
+						break;
+					}
+				}
+			}
+
+			if ( stranded && now - lastRebuildTimestamp >= RECONCILE_MIN_INTERVAL_MS ) {
+				lastRebuildTimestamp = now;
+				logger.warn(
+				    "Spool directory contains entries the running store cannot read; rebuilding spool cache to reclaim them"
+				);
+				CacheService cacheService = runtime.getCacheService();
+				cacheService.shutdownCache( spoolCache );
+				cacheService.shutdownCache( bounceCache );
+				ensureSpoolCaches( cacheService );
+			}
+		} catch ( Exception e ) {
+			logger.error( "Spool directory reconciliation failed: " + e.getMessage() );
+		}
 	}
 
 	protected static void onSpoolProcessed( ScheduledTask task, Optional<?> outcome ) {
